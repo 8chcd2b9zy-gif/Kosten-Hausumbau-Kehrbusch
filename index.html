@@ -106,7 +106,12 @@ const amtInput=c=>c?(c/100).toFixed(2).replace('.',','):'';
 function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('show');clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove('show'),2600)}
 const STATUS={bezahlt:'Bezahlt',offen:'Offen',geplant:'Geplant'};
 const FIN={kfw:'KfW 261',eigen:'Eigenmittel'};
-const finOf=e=>e.fin==='eigen'?'eigen':'kfw';
+const finOf=e=>e.fin==='kfw'||e.fin==='eigen'?e.fin:(e.type==='credit'?'eigen':'kfw');
+const isCredit=e=>e.type==='credit';
+const STATUS_G={bezahlt:'Erhalten',offen:'Ausstehend',geplant:'Geplant'};
+const stLabel=e=>(isCredit(e)?STATUS_G:STATUS)[e.status]||'';
+const signed=e=>(isCredit(e)?-1:1)*(e.amount||0);
+const GUT_ID='c-gutschriften';
 
 /* ---------- Speicher ---------- */
 const DEFAULT_CATS=['Planung & Genehmigung','Abbruch & Entsorgung','Rohbau & Maurer','Dach','Fenster & Türen','Elektro & Smart Home','Sanitär','Heizung','Trockenbau & Putz','Estrich & Boden','Fliesen','Maler','Küche','Außenanlagen','Sonstiges']
@@ -117,6 +122,7 @@ const saveSettings=()=>localStorage.setItem('uk_settings',JSON.stringify(setting
 let state=(()=>{try{const d=JSON.parse(localStorage.getItem('uk_data'));if(d&&d.categories)return d}catch{}return{categories:clean(DEFAULT_CATS),entries:[]}})();
 const saveLocal=()=>localStorage.setItem('uk_data',JSON.stringify(state));
 state.meta=state.meta||{id:'config',kfw:0};
+if(!localStorage.getItem('uk_mig_gut')){if(!state.categories.some(c=>c.id===GUT_ID))state.categories.push({id:GUT_ID,name:'Gutschriften & Verkäufe',budget:0,order:99});localStorage.setItem('uk_mig_gut','1')}
 saveLocal();
 navigator.storage?.persist?.();
 
@@ -183,39 +189,56 @@ function parseCfg(t){const m=String(t).match(/\{[\s\S]*\}/);if(!m)throw new Erro
 /* ---------- Berechnungen ---------- */
 const sortedCats=()=>[...state.categories].sort((a,b)=>(a.order??0)-(b.order??0)||a.name.localeCompare(b.name));
 const catName=id=>state.categories.find(c=>c.id===id)?.name||'—';
-function sums(entries){const s={bezahlt:0,offen:0,geplant:0,n:entries.length,kfw:0,eigen:0,kfwPlan:0,eigenPlan:0};for(const e of entries){const st=e.status||'bezahlt';s[st]+=e.amount||0;s[finOf(e)+(st==='geplant'?'Plan':'')]+=e.amount||0}s.ist=s.bezahlt+s.offen;s.prog=s.ist+s.geplant;return s}
+function sums(entries){const s={bezahlt:0,offen:0,geplant:0,n:entries.length,kfw:0,eigen:0,kfwPlan:0,eigenPlan:0,gut:0,gutPlan:0,kfwGut:0,eigenGut:0,kfwGutPlan:0,eigenGutPlan:0};
+  for(const e of entries){const st=e.status||'bezahlt',a=e.amount||0;
+    if(isCredit(e)){const f=finOf(e);if(st==='geplant'){s.gutPlan+=a;s[f+'GutPlan']+=a}else{s.gut+=a;s[f+'Gut']+=a}continue}
+    s[st]+=a;s[finOf(e)+(st==='geplant'?'Plan':'')]+=a}
+  s.ausg=s.bezahlt+s.offen;s.ist=s.ausg-s.gut;s.prog=s.ist+s.geplant-s.gutPlan;return s}
+function netLine(s){if(!s.gut&&!s.gutPlan)return'';
+  return `<div class="small muted">Ausgaben ${fmt(s.ausg)} − Gutschriften <b style="color:var(--paid)">${fmt(s.gut)}</b>${s.gutPlan?' · erwartet weitere '+fmt(s.gutPlan):''}</div>`}
 const byDate=(a,b)=>(b.date||'').localeCompare(a.date||'')||(b.updatedAt||0)-(a.updatedAt||0);
 
 /* ---------- Ansichten ---------- */
 let view='overview',filter={q:'',st:'',fin:''};
 function entryRow(e,showCat){
-  const meta=[finOf(e)==='eigen'?'Eigenmittel':'',e.vendor,dDE(e.date),showCat?catName(e.catId):'',e.by?'von '+e.by:''].filter(Boolean).join(' · ');
+  const meta=[isCredit(e)?'Gutschrift'+(finOf(e)==='kfw'?' (KfW)':''):finOf(e)==='eigen'?'Eigenmittel':'',e.vendor,dDE(e.date),showCat?catName(e.catId):'',e.by?'von '+e.by:''].filter(Boolean).join(' · ');
   return `<div class="item" data-a="edit" data-id="${esc(e.id)}"><div class="grow"><div class="t">${e.hasPhoto?'📎 ':''}${esc(e.title||'Ohne Bezeichnung')}</div><div class="m">${esc(meta)}</div></div>
-  <div class="amt">${fmt(e.amount)}<br><span class="pill ${esc(e.status)}">${STATUS[e.status]||''}</span></div></div>`}
+  <div class="amt"${isCredit(e)?' style="color:var(--paid)"':''}>${isCredit(e)?'−':''}${fmt(e.amount)}<br><span class="pill ${esc(e.status)}">${stLabel(e)}</span></div></div>`}
 function statsBox(s){return `<div class="stats"><div><span class="dot" style="background:var(--paid)"></span><span class="small muted">Bezahlt</span><b>${fmt(s.bezahlt)}</b></div><div><span class="dot" style="background:var(--open)"></span><span class="small muted">Offen</span><b>${fmt(s.offen)}</b></div><div><span class="dot" style="background:var(--plan)"></span><span class="small muted">Geplant</span><b>${fmt(s.geplant)}</b></div></div>`}
-function budgetBar(ist,budget){if(!budget)return'';const p=Math.min(100,ist/budget*100);
+function budgetBar(ist,budget){if(!budget)return'';const p=Math.max(0,Math.min(100,ist/budget*100));
   return `<div class="bar"><b class="${ist>budget?'over':''}" style="width:${p}%"></b></div><div class="small muted" style="margin-top:4px">Budget ${fmt(budget)} · ${ist>budget?'überschritten um '+fmt(ist-budget):'Rest '+fmt(budget-ist)}</div>`}
 
 function finCard(s){const K=state.meta?.kfw||0;if(!s.n&&!K)return'';
-  const rest=K-s.kfw,restP=K-s.kfw-s.kfwPlan;
+  const kfw=s.kfw-s.kfwGut,eig=s.eigen-s.eigenGut;
+  const rest=K-kfw,restP=K-kfw-s.kfwPlan+s.kfwGutPlan,eigP=s.eigenPlan-s.eigenGutPlan;
   return `<h2>Finanzierung</h2><div class="card" data-a="tab" data-v="settings" style="cursor:pointer">
-  <div class="row"><div class="grow"><div class="small muted">Über KfW 261</div><b style="font-size:20px">${fmt(s.kfw)}</b></div>
-  <div style="text-align:right"><div class="small muted">Eigenmittel</div><b style="font-size:20px">${fmt(s.eigen)}</b></div></div>
-  ${K?`<div class="bar"><b class="${s.kfw>K?'over':''}" style="width:${Math.min(100,s.kfw/K*100)}%"></b></div>
+  <div class="row" style="align-items:flex-start"><div class="grow"><div class="small muted">Über KfW 261</div><b style="font-size:20px">${fmt(kfw)}</b>
+    ${s.kfwGut?`<div class="small muted">nach Gutschriften ${fmt(s.kfwGut)}</div>`:''}</div>
+  <div style="text-align:right"><div class="small muted">${eig<0?'Eigenmittel-Überschuss':'Eigenmittel'}</div><b style="font-size:20px${eig<0?';color:var(--paid)':''}">${fmt(Math.abs(eig))}</b>
+    ${s.eigenGut?`<div class="small muted">Ausgaben ${fmt(s.eigen)}<br>− Verkäufe <span style="color:var(--paid)">${fmt(s.eigenGut)}</span></div>`:''}</div></div>
+  ${K?`<div class="bar"><b class="${kfw>K?'over':''}" style="width:${Math.max(0,Math.min(100,kfw/K*100))}%"></b></div>
   <div class="small muted" style="margin-top:4px">Kredit ${fmt(K)} · ${rest<0?'überschritten um <b style="color:var(--danger)">'+fmt(-rest)+'</b>':'noch verfügbar <b style="color:var(--text)">'+fmt(rest)+'</b>'}</div>
-  ${s.kfwPlan?`<div class="small muted">Nach geplanten Posten: ${restP<0?'<b style="color:var(--danger)">'+fmt(-restP)+' über Kredit</b>':fmt(restP)+' übrig'}</div>`:''}`
+  ${s.kfwPlan||s.kfwGutPlan?`<div class="small muted">Nach geplanten Posten: ${restP<0?'<b style="color:var(--danger)">'+fmt(-restP)+' über Kredit</b>':fmt(restP)+' übrig'}</div>`:''}`
   :`<div class="hint">Kreditsumme in den Einstellungen eintragen, um den Restbetrag zu sehen.</div>`}
-  ${s.eigenPlan?`<div class="small muted">Eigenmittel geplant: ${fmt(s.eigenPlan)}</div>`:''}</div>`}
+  ${eigP?`<div class="small muted">Eigenmittel geplant: ${eigP<0?'Überschuss '+fmt(-eigP)+' erwartet':fmt(eigP)}</div>`:''}</div>`}
+const BACKUP_DAYS=30;
+function backupInfo(){const t=+localStorage.getItem('uk_lastBackup')||0;const days=t?Math.floor((Date.now()-t)/864e5):null;
+  const snooze=+localStorage.getItem('uk_snooze')||0;
+  return{t,days,due:state.entries.length>0&&(days===null||days>=BACKUP_DAYS)&&Date.now()>snooze}}
+function backupBanner(){const b=backupInfo();if(!b.due)return'';
+  return `<div class="card" style="border:2px solid var(--open)"><div class="row"><div style="font-size:26px">💾</div><div class="grow">
+  <b>Backup fällig</b><div class="small muted">${b.days===null?'Auf diesem Gerät wurde noch kein Backup gemacht.':'Letztes Backup vor '+b.days+' Tagen.'} Sichere es in iCloud Drive über „In Dateien sichern“.</div></div></div>
+  <button class="btn" data-a="backup">Jetzt sichern</button><button class="btn danger" style="color:var(--muted);margin-top:0" data-a="snooze">In 3 Tagen erinnern</button></div>`}
 function vOverview(){
   const s=sums(state.entries),budget=state.categories.reduce((a,c)=>a+(c.budget||0),0);
   const cats=sortedCats().map(c=>({c,s:sums(state.entries.filter(e=>e.catId===c.id))}));
   const max=Math.max(1,...cats.map(x=>x.s.ist));
   const used=cats.filter(x=>x.s.n||x.c.budget),unused=cats.filter(x=>!x.s.n&&!x.c.budget);
-  const catRow=({c,s})=>`<div class="item" data-a="cat" data-id="${esc(c.id)}"><div class="grow"><div class="row"><div class="t grow">${esc(c.name)}</div><div class="amt">${fmt(s.ist)}</div></div>
-    <div class="bar"><b class="${c.budget&&s.ist>c.budget?'over':''}" style="width:${c.budget?Math.min(100,s.ist/c.budget*100):s.ist/max*100}%"></b></div>
-    <div class="m" style="margin-top:4px">${s.n} ${s.n===1?'Eintrag':'Einträge'}${s.geplant?' · geplant '+fmt(s.geplant):''}${c.budget?' · Budget '+fmt(c.budget):''}</div></div></div>`;
-  return `<div class="card"><div class="muted small">Gesamtkosten (bezahlt + offen)</div><div class="big">${fmt(s.ist)}</div>
-    ${s.geplant?`<div class="small muted">Prognose inkl. geplant: <b style="color:var(--text)">${fmt(s.prog)}</b></div>`:''}
+  const catRow=({c,s})=>`<div class="item" data-a="cat" data-id="${esc(c.id)}"><div class="grow"><div class="row"><div class="t grow">${esc(c.name)}</div><div class="amt"${s.ist<0?' style="color:var(--paid)"':''}>${fmt(s.ist)}</div></div>
+    <div class="bar"><b class="${c.budget&&s.ist>c.budget?'over':''}" style="width:${Math.max(0,c.budget?Math.min(100,s.ist/c.budget*100):s.ist/max*100)}%;${s.ist<0?'background:var(--paid)':''}"></b></div>
+    <div class="m" style="margin-top:4px">${s.n} ${s.n===1?'Eintrag':'Einträge'}${s.geplant?' · geplant '+fmt(s.geplant):''}${s.gut?' · Gutschriften '+fmt(s.gut):''}${c.budget?' · Budget '+fmt(c.budget):''}</div></div></div>`;
+  return `${backupBanner()}<div class="card"><div class="muted small">Gesamtkosten (${s.gut?'netto, nach Gutschriften':'bezahlt + offen'})</div><div class="big">${fmt(s.ist)}</div>
+    ${netLine(s)}${s.geplant||s.gutPlan?`<div class="small muted">Prognose inkl. geplant: <b style="color:var(--text)">${fmt(s.prog)}</b></div>`:''}
     ${budgetBar(s.ist,budget)}${statsBox(s)}</div>
   ${finCard(s)}
   <h2>Gewerke</h2><div class="list">${used.map(catRow).join('')||'<div class="empty">Noch keine Kosten erfasst.<br>Tippe auf <b>+</b>, um die erste Rechnung einzutragen.</div>'}</div>
@@ -227,19 +250,19 @@ function vCat(id){
   const es=state.entries.filter(e=>e.catId===id).sort(byDate),s=sums(es);
   return `<button class="back" data-a="tab" data-v="overview">‹ Übersicht</button>
   <div class="card"><div class="row"><div class="grow muted small">${esc(c.name)}</div><button class="link" data-a="editcat" data-id="${esc(c.id)}">Bearbeiten</button></div>
-  <div class="big">${fmt(s.ist)}</div>${s.geplant?`<div class="small muted">Prognose inkl. geplant: ${fmt(s.prog)}</div>`:''}${budgetBar(s.ist,c.budget)}${statsBox(s)}</div>
+  <div class="big"${s.ist<0?' style="color:var(--paid)"':''}>${fmt(s.ist)}</div>${netLine(s)}${s.geplant||s.gutPlan?`<div class="small muted">Prognose inkl. geplant: ${fmt(s.prog)}</div>`:''}${budgetBar(s.ist,c.budget)}${s.ausg||s.geplant?statsBox(s):''}</div>
   <div class="list">${es.map(e=>entryRow(e,false)).join('')||'<div class="empty">Noch keine Einträge in diesem Gewerk.</div>'}</div>`}
 
 function listResults(){
   const q=filter.q.toLowerCase();
-  const es=state.entries.filter(e=>(!filter.st||e.status===filter.st)&&(!filter.fin||finOf(e)===filter.fin)&&(!q||[e.title,e.vendor,e.note,catName(e.catId)].join(' ').toLowerCase().includes(q))).sort(byDate);
-  const s=sums(es);
-  return `<div class="small muted" style="margin:0 4px">${es.length} Einträge · Summe ${fmt(filter.st?s[filter.st]:s.ist)}</div>
+  const es=state.entries.filter(e=>(!filter.st||e.status===filter.st)&&(!filter.fin||(filter.fin==='gut'?isCredit(e):finOf(e)===filter.fin))&&(!q||[e.title,e.vendor,e.note,catName(e.catId)].join(' ').toLowerCase().includes(q))).sort(byDate);
+  const tot=es.filter(e=>filter.st?e.status===filter.st:e.status!=='geplant').reduce((a,e)=>a+signed(e),0);
+  return `<div class="small muted" style="margin:0 4px">${es.length} Einträge · Summe ${fmt(tot)}</div>
   <div class="list">${es.map(e=>entryRow(e,true)).join('')||'<div class="empty">Keine Einträge gefunden.</div>'}</div>`}
 function vList(){
   return `<input id="q" type="search" placeholder="Suchen (Firma, Bezeichnung, Gewerk…)" value="${esc(filter.q)}" style="margin-top:8px">
   <div class="chips">${[['','Alle'],['bezahlt','Bezahlt'],['offen','Offen'],['geplant','Geplant']].map(([k,l])=>`<button data-a="flt" data-v="${k}" class="${filter.st===k?'on':''}">${l}</button>`).join('')}</div>
-  <div class="chips" style="margin-top:-4px">${[['','Alle Finanzierungen'],['kfw','KfW 261'],['eigen','Eigenmittel']].map(([k,l])=>`<button data-a="fltfin" data-v="${k}" class="${filter.fin===k?'on':''}">${l}</button>`).join('')}</div>
+  <div class="chips" style="margin-top:-4px">${[['','Alle Finanzierungen'],['kfw','KfW 261'],['eigen','Eigenmittel'],['gut','Gutschriften']].map(([k,l])=>`<button data-a="fltfin" data-v="${k}" class="${filter.fin===k?'on':''}">${l}</button>`).join('')}</div>
   <div id="res">${listResults()}</div>`}
 
 function vSettings(){
@@ -265,7 +288,7 @@ function vSettings(){
   <button class="btn sec" data-a="backup">Komplett-Backup (inkl. Fotos) sichern</button>
   <button class="btn sec" data-a="import">Backup wiederherstellen</button>
   <input type="file" id="impfile" accept="application/json,.json" hidden>
-  <div class="hint">Tipp: Backup über „In Dateien sichern“ in iCloud Drive ablegen.</div></div>
+  <div class="hint">Tipp: Backup über „In Dateien sichern“ in iCloud Drive ablegen. ${(()=>{const b=backupInfo();return b.t?'Letztes Backup auf diesem Gerät: '+new Date(b.t).toLocaleDateString('de-DE')+'.':'Auf diesem Gerät noch kein Backup.'})()} Die App erinnert dich alle ${BACKUP_DAYS} Tage.</div></div>
   <p class="small muted" style="text-align:center;margin-top:24px">Umbau-Kosten · ${state.entries.length} Einträge gespeichert</p>`}
 
 function render(){
@@ -291,16 +314,17 @@ $('#sheet').addEventListener('click',e=>{if(e.target.id==='sheet')closeSheet()})
 
 let draftPhoto=null; // undefined = unverändert, null = entfernt, string = neu
 async function entrySheet(e,catId){
-  const isNew=!e;e=e||{id:uid(),catId:catId||sortedCats()[0]?.id,date:today(),status:'bezahlt',amount:0};
+  const isNew=!e;e=e||{id:uid(),catId:catId||sortedCats()[0]?.id,date:today(),status:'bezahlt',amount:0,type:catId===GUT_ID?'credit':'cost'};
   draftPhoto=undefined;
   openSheet(`<div class="sheethead"><button class="link" data-a="close">Abbrechen</button><h3>${isNew?'Neuer Eintrag':'Eintrag'}</h3><button class="link" style="font-weight:600" data-a="saveentry" data-id="${esc(e.id)}" data-new="${isNew?1:''}">Sichern</button></div>
+  <div class="seg" id="f-type" style="margin-top:6px"><button type="button" data-a="seg" data-v="cost" class="${isCredit(e)?'':'on'}">Ausgabe</button><button type="button" data-a="seg" data-v="credit" class="${isCredit(e)?'on':''}">Gutschrift / Verkauf</button></div>
   <label>Betrag (brutto, €)</label><input id="f-amt" inputmode="decimal" value="${amtInput(e.amount)}" placeholder="0,00" style="font-size:24px;font-weight:600">
   <label>Bezeichnung</label><input id="f-title" value="${esc(e.title||'')}" placeholder="z. B. Abschlagsrechnung Elektro">
   <label>Gewerk / Seite</label><select id="f-cat">${sortedCats().map(c=>`<option value="${esc(c.id)}" ${c.id===e.catId?'selected':''}>${esc(c.name)}</option>`).join('')}</select>
-  <label>Status</label><div class="seg" id="f-st">${Object.entries(STATUS).map(([k,l])=>`<button type="button" data-a="seg" data-v="${k}" class="${e.status===k?'on':''}">${l}</button>`).join('')}</div>
+  <label>Status</label><div class="seg" id="f-st">${Object.entries(isCredit(e)?STATUS_G:STATUS).map(([k,l])=>`<button type="button" data-a="seg" data-v="${k}" class="${e.status===k?'on':''}">${l}</button>`).join('')}</div>
   <div class="hint">Geplant = Angebot/Schätzung, zählt nur zur Prognose.</div>
-  <label>Finanzierung</label><div class="seg" id="f-fin">${Object.entries(FIN).map(([k,l])=>`<button type="button" data-a="seg" data-v="${k}" class="${finOf(e)===k?'on':''}">${l}</button>`).join('')}</div>
-  <label>Firma / Händler</label><input id="f-vendor" value="${esc(e.vendor||'')}" placeholder="z. B. Elektro Rox">
+  <div id="f-finwrap"><label id="f-finlabel">${isCredit(e)?'Verrechnen mit':'Finanzierung'}</label><div class="seg" id="f-fin">${Object.entries(FIN).map(([k,l])=>`<button type="button" data-a="seg" data-v="${k}" class="${finOf(e)===k?'on':''}">${l}</button>`).join('')}</div><div class="hint" id="f-finhint">${isCredit(e)?'Verkäufe werden mit den Eigenmitteln verrechnet. „KfW 261“ nur für Rückerstattungen auf KfW-Rechnungen.':''}</div></div>
+  <label id="f-vlabel">${isCredit(e)?'Käufer / von wem':'Firma / Händler'}</label><input id="f-vendor" value="${esc(e.vendor||'')}" placeholder="z. B. Elektro Rox">
   <label>Datum</label><input id="f-date" type="date" value="${esc(e.date||today())}">
   <label>Notiz</label><textarea id="f-note" placeholder="Rechnungsnr., Details…">${esc(e.note||'')}</textarea>
   <label>Beleg-Foto</label><div id="f-ph"></div>
@@ -308,11 +332,18 @@ async function entrySheet(e,catId){
   <button class="btn sec" data-a="pickphoto">📷 Foto aufnehmen / auswählen</button>
   ${isNew?'':`<button class="btn danger" data-a="delentry" data-id="${esc(e.id)}">Eintrag löschen</button>
   <div class="hint" style="text-align:center">${e.by?'Erfasst von '+esc(e.by):''}</div>`}`);
+  applyType();
   $('#f-file').onchange=async ev=>{const file=ev.target.files[0];if(!file)return;toast('Foto wird verarbeitet…');
     try{draftPhoto=await compress(file);showPhoto(draftPhoto)}catch(err){toast('Foto konnte nicht geladen werden')}};
   if(isNew)setTimeout(()=>$('#f-amt')?.focus(),250);
   if(e.hasPhoto){const d=await getPhoto(e.id);if(d&&draftPhoto===undefined)showPhoto(d)}
 }
+function applyType(toggled){const c=$('#f-type .on')?.dataset.v==='credit';
+  if(toggled)$('#f-fin').querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.v===(c?'eigen':'kfw')));
+  $('#f-finlabel').textContent=c?'Verrechnen mit':'Finanzierung';
+  $('#f-finhint').textContent=c?'Verkäufe werden mit den Eigenmitteln verrechnet. „KfW 261“ nur für Rückerstattungen auf KfW-Rechnungen.':'';$('#f-vlabel').textContent=c?'Käufer / von wem':'Firma / Händler';
+  $('#f-title').placeholder=c?'z. B. Verkauf alte Heizkörper, Rückerstattung…':'z. B. Abschlagsrechnung Elektro';
+  $('#f-st').querySelectorAll('button').forEach(b=>b.textContent=(c?STATUS_G:STATUS)[b.dataset.v])}
 function showPhoto(d){$('#f-ph').innerHTML=d?`<img class="photo" src="${d}" data-a="zoom"><button class="link" style="color:var(--danger)" data-a="rmphoto">Foto entfernen</button>`:''}
 async function compress(file){
   const url=URL.createObjectURL(file);const img=new Image();img.src=url;await img.decode();
@@ -332,22 +363,25 @@ function catSheet(c){
 /* ---------- Export / Import ---------- */
 async function shareFile(name,type,content){
   const file=new File([content],name,{type});
-  if(navigator.canShare?.({files:[file]})){try{await navigator.share({files:[file]});return}catch(e){if(e.name==='AbortError')return}}
-  const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1000)}
+  if(navigator.canShare?.({files:[file]})){try{await navigator.share({files:[file]});return true}catch(e){if(e.name==='AbortError')return false}}
+  const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1000);return true}
 function exportCSV(){
   const n=v=>(v/100).toFixed(2).replace('.',','),q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
-  const rows=[['Datum','Gewerk','Bezeichnung','Firma','Status','Betrag (EUR)','Notiz','Erfasst von','Finanzierung']];
-  for(const e of [...state.entries].sort(byDate))rows.push([dDE(e.date),catName(e.catId),e.title,e.vendor,STATUS[e.status],n(e.amount||0),e.note,e.by,FIN[finOf(e)]].map((v,i)=>i===5?v:q(v)));
+  const rows=[['Datum','Gewerk','Bezeichnung','Firma','Status','Betrag (EUR)','Notiz','Erfasst von','Finanzierung','Art']];
+  for(const e of [...state.entries].sort(byDate))rows.push([dDE(e.date),catName(e.catId),e.title,e.vendor,stLabel(e),n(signed(e)),e.note,e.by,FIN[finOf(e)],isCredit(e)?'Gutschrift':'Ausgabe'].map((v,i)=>i===5?v:q(v)));
   rows.push([]);rows.push([q('Übersicht')]);
   for(const c of sortedCats()){const s=sums(state.entries.filter(e=>e.catId===c.id));if(s.n||c.budget)rows.push(['',q(c.name),q('Ist'),'','',n(s.ist),q('Geplant: '+n(s.geplant)+' / Budget: '+n(c.budget||0))])}
-  const s=sums(state.entries);rows.push(['',q('GESAMT'),q('bezahlt + offen'),'','',n(s.ist)]);
-  rows.push(['',q('davon KfW 261'),'','','',n(s.kfw)]);rows.push(['',q('davon Eigenmittel'),'','','',n(s.eigen)]);
-  if(state.meta?.kfw){rows.push(['',q('KfW-Kreditsumme'),'','','',n(state.meta.kfw)]);rows.push(['',q('KfW noch verfügbar'),'','','',n(state.meta.kfw-s.kfw)])}
+  const s=sums(state.entries);rows.push(['',q('Ausgaben'),q('bezahlt + offen'),'','',n(s.ausg)]);
+  rows.push(['',q('Gutschriften'),q('erhalten + ausstehend'),'','',n(-s.gut)]);
+  rows.push(['',q('GESAMT (netto)'),'','','',n(s.ist)]);
+  rows.push(['',q('davon KfW 261 (netto)'),'','','',n(s.kfw-s.kfwGut)]);rows.push(['',q('davon Eigenmittel (netto, nach Verkäufen)'),'','','',n(s.eigen-s.eigenGut)]);
+  if(state.meta?.kfw){rows.push(['',q('KfW-Kreditsumme'),'','','',n(state.meta.kfw)]);rows.push(['',q('KfW noch verfügbar'),'','','',n(state.meta.kfw-s.kfw+s.kfwGut)])}
   shareFile(`Umbaukosten_${today()}.csv`,'text/csv','﻿'+rows.map(r=>r.join(';')).join('\r\n'))}
 async function exportBackup(){
   toast('Backup wird erstellt…');const photos={};
   for(const e of state.entries)if(e.hasPhoto){const d=await getPhoto(e.id);if(d)photos[e.id]=d}
-  shareFile(`Umbaukosten_Backup_${today()}.json`,'application/json',JSON.stringify({app:'umbau-kosten',v:1,date:new Date().toISOString(),...state,photos}))}
+  const ok=await shareFile(`Umbaukosten_Backup_${today()}.json`,'application/json',JSON.stringify({app:'umbau-kosten',v:1,date:new Date().toISOString(),...state,photos}));
+  if(ok){localStorage.setItem('uk_lastBackup',Date.now());localStorage.removeItem('uk_snooze');render();toast('Backup erstellt ✓')}}
 async function importBackup(file){
   if(!file)return;try{const d=JSON.parse(await file.text());if(d.app!=='umbau-kosten')throw new Error('Keine Umbau-Kosten-Sicherung');
     if(d.meta&&!state.meta?.kfw)saveMeta({kfw:d.meta.kfw||0});
@@ -364,14 +398,14 @@ document.addEventListener('click',async ev=>{
   else if(a==='add')entrySheet(null,view.startsWith('cat:')?view.slice(4):null);
   else if(a==='edit')entrySheet(state.entries.find(e=>e.id===id));
   else if(a==='close')closeSheet();
-  else if(a==='seg'){t.parentNode.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b===t))}
+  else if(a==='seg'){t.parentNode.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b===t));if(t.parentNode.id==='f-type')applyType(true)}
   else if(a==='pickphoto')$('#f-file').click();
   else if(a==='rmphoto'){draftPhoto=null;showPhoto(null)}
   else if(a==='zoom'){const w=window.open();if(w)w.document.write(`<img src="${t.src}" style="width:100%">`)}
   else if(a==='saveentry'){
     const amount=parseAmount($('#f-amt').value);if(isNaN(amount)){toast('Bitte einen gültigen Betrag eingeben');$('#f-amt').focus();return}
     const old=state.entries.find(e=>e.id===id)||{};
-    const e={...old,id,amount,title:$('#f-title').value.trim(),catId:$('#f-cat').value,status:$('#f-st .on')?.dataset.v||'bezahlt',fin:$('#f-fin .on')?.dataset.v||'kfw',
+    const e={...old,id,amount,title:$('#f-title').value.trim(),catId:$('#f-cat').value,status:$('#f-st .on')?.dataset.v||'bezahlt',type:$('#f-type .on')?.dataset.v==='credit'?'credit':'cost',fin:$('#f-fin .on')?.dataset.v||'kfw',
       vendor:$('#f-vendor').value.trim(),date:$('#f-date').value||today(),note:$('#f-note').value.trim(),by:old.by||settings.name||''};
     if(draftPhoto){e.hasPhoto=true;await savePhoto(id,draftPhoto)}
     else if(draftPhoto===null){e.hasPhoto=false;idb.del(id);rdel('photos',id)}
@@ -387,6 +421,7 @@ document.addEventListener('click',async ev=>{
   else if(a==='fltfin'){filter.fin=t.dataset.v;render()}
   else if(a==='csv')exportCSV();
   else if(a==='backup')exportBackup();
+  else if(a==='snooze'){localStorage.setItem('uk_snooze',Date.now()+3*864e5);render();toast('Ich erinnere dich in 3 Tagen')}
   else if(a==='import')$('#impfile').click();
   else if(a==='connect'){
     try{const config=parseCfg($('#cfg').value),household=$('#hh').value.trim().toLowerCase().replace(/[^a-z0-9-]+/g,'-'),email=$('#em').value.trim(),pw=$('#pw').value;
@@ -406,7 +441,12 @@ if(location.hash.startsWith('#join=')){
   try{const j=JSON.parse(decodeURIComponent(escape(atob(location.hash.slice(6)))));settings.sync={config:j.c,household:j.h,email:''};saveSettings();view='settings';
     history.replaceState(null,'',location.pathname);setTimeout(()=>toast('Einladung übernommen – bitte unten mit E-Mail & Passwort anmelden'),400)}catch{}}
 render();
-if(settings.sync?.email)connect().then(render).catch(e=>{remote=null;toast(e.message)});
+// v4-Gutschriften hatten intern „KfW“ gespeichert -> einmalig auf Eigenmittel umstellen
+function migrateCredits(){if(localStorage.getItem('uk_mig_gutfin'))return;
+  for(const e of [...state.entries])if(isCredit(e)&&e.fin==='kfw'&&(e.updatedAt||0)<Date.UTC(2026,10,14))saveEntry({...e,fin:'eigen'});
+  localStorage.setItem('uk_mig_gutfin','1')}
+if(settings.sync?.email)connect().then(()=>setTimeout(migrateCredits,1500)).then(render).catch(e=>{remote=null;toast(e.message)});
+else migrateCredits();
 if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js');
 </script>
 </body>
